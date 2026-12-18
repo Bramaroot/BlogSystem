@@ -1,4 +1,7 @@
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
 const db = require('../config/db');
 const auth = require('../middlewares/auth');
 const {
@@ -7,6 +10,57 @@ const {
 } = require('../services/commentaires.service');
 
 const router = express.Router();
+
+const uploadDir = path.join(__dirname, '..', 'uploads');
+const allowedImageTypes = new Map([
+  ['image/jpeg', '.jpg'],
+  ['image/png', '.png'],
+  ['image/webp', '.webp'],
+  ['image/gif', '.gif'],
+]);
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(uploadDir, { recursive: true });
+      cb(null, uploadDir);
+    },
+    filename: (_req, file, cb) => {
+      const ext = allowedImageTypes.get(file.mimetype) || path.extname(file.originalname).toLowerCase() || '.jpg';
+      const unique = `${Date.now()}-${Math.round(Math.random() * 1e6)}`;
+      cb(null, `billet-${unique}${ext}`);
+    },
+  }),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (allowedImageTypes.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Format d’image non supporté (JPG, PNG, WEBP ou GIF uniquement).'));
+    }
+  },
+});
+
+function normalizeMediaUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+// 0. Upload d'une image de billet (protégé : auteur ou admin)
+router.post('/upload', auth, (req, res) => {
+  upload.single('image')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ error: err.message || 'Téléversement impossible.' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'Aucun fichier image reçu.' });
+    }
+    const relativePath = `/uploads/${req.file.filename}`;
+    const url = `${req.protocol}://${req.get('host')}${relativePath}`;
+    res.status(201).json({ url, path: relativePath });
+  });
+});
 
 // 1. Liste publique : uniquement les billets publiés
 router.get('/', async (req, res) => {
@@ -103,10 +157,12 @@ router.get('/:idOrSlug', auth.optionalAuth, async (req, res) => {
 // 5. Créer un billet (protégé : auteur ou admin)
 router.post('/', auth, async (req, res) => {
   try {
-    const { titre, contenu, media_url = null, statut = 'publie' } = req.body;
+    const { titre, contenu, media_url, statut = 'publie' } = req.body;
     if (!titre || !contenu) {
       return res.status(400).json({ error: 'Titre et contenu requis.' });
     }
+
+    const cleanMediaUrl = normalizeMediaUrl(media_url);
 
     const slug = titre
       .toLowerCase()
@@ -119,7 +175,7 @@ router.post('/', auth, async (req, res) => {
     const [result] = await db.query(
       `INSERT INTO billets (titre, slug, contenu, media_url, statut, date_publication, auteur_id)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [titre, slug, contenu, media_url, statut, date_publication, req.user.id]
+      [titre, slug, contenu, cleanMediaUrl, statut, date_publication, req.user.id]
     );
 
     res.status(201).json({
@@ -151,7 +207,8 @@ router.put('/:id', auth, async (req, res) => {
     const nouveauStatut = statut || billet.statut;
     const date_publication =
       nouveauStatut === 'publie' && !billet.date_publication ? new Date() : billet.date_publication;
-    const nouvelleMediaUrl = media_url !== undefined ? media_url : billet.media_url;
+    const nouvelleMediaUrl =
+      media_url !== undefined ? normalizeMediaUrl(media_url) : billet.media_url;
 
     await db.query(
       `UPDATE billets
