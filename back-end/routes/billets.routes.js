@@ -1,6 +1,10 @@
 const express = require('express');
 const db = require('../config/db');
 const auth = require('../middlewares/auth');
+const {
+  listCommentsForBillet,
+  createCommentForBillet,
+} = require('../services/commentaires.service');
 
 const router = express.Router();
 
@@ -8,12 +12,13 @@ const router = express.Router();
 router.get('/', async (req, res) => {
   try {
     const [rows] = await db.query(`
-      SELECT b.id, b.titre, b.slug, b.contenu, b.media_url, b.date_publication,
+      SELECT b.id, b.titre, b.slug, b.contenu, b.media_url, b.statut,
+             b.date_creation, b.date_publication, b.auteur_id,
              u.identifiant AS auteur
       FROM billets b
       JOIN utilisateurs u ON b.auteur_id = u.id
       WHERE b.statut = 'publie'
-      ORDER BY b.date_publication DESC
+      ORDER BY COALESCE(b.date_publication, b.date_creation) DESC
     `);
     res.json(rows);
   } catch (err) {
@@ -25,7 +30,11 @@ router.get('/', async (req, res) => {
 router.get('/mes-billets', auth, async (req, res) => {
   try {
     const [rows] = await db.query(
-      'SELECT * FROM billets WHERE auteur_id = ? ORDER BY date_creation DESC',
+      `SELECT b.*, u.identifiant AS auteur
+       FROM billets b
+       JOIN utilisateurs u ON b.auteur_id = u.id
+       WHERE b.auteur_id = ?
+       ORDER BY b.date_creation DESC`,
       [req.user.id]
     );
     res.json(rows);
@@ -34,26 +43,64 @@ router.get('/mes-billets', auth, async (req, res) => {
   }
 });
 
-// 3. Lire un billet public par son slug
-router.get('/:slug', async (req, res) => {
+// 3. Commentaires d'un billet (attendu par le front : /api/billets/:id/commentaires)
+router.get('/:idOrSlug/commentaires', auth.optionalAuth, async (req, res) => {
   try {
-    const [rows] = await db.query(`
-      SELECT b.*, u.identifiant AS auteur
-      FROM billets b
-      JOIN utilisateurs u ON b.auteur_id = u.id
-      WHERE b.slug = ? AND b.statut = 'publie'
-    `, [req.params.slug]);
-
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Billet introuvable ou non publié.' });
+    const includeAll = req.user?.role === 'admin';
+    const result = await listCommentsForBillet(req.params.idOrSlug, { includeAll });
+    if (result.error) {
+      return res.status(result.status).json({ error: result.error });
     }
-    res.json(rows[0]);
+    res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// 4. Créer un billet (protégé : auteur ou admin)
+router.post('/:idOrSlug/commentaires', async (req, res) => {
+  try {
+    const result = await createCommentForBillet(req.params.idOrSlug, req.body);
+    if (result.error) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Lire un billet par son id ou son slug (brouillon autorisé pour son auteur ou admin)
+router.get('/:idOrSlug', auth.optionalAuth, async (req, res) => {
+  try {
+    const isNumericId = /^\d+$/.test(req.params.idOrSlug);
+    const whereClause = isNumericId ? 'b.id = ?' : 'b.slug = ?';
+    const [rows] = await db.query(
+      `SELECT b.*, u.identifiant AS auteur
+       FROM billets b
+       JOIN utilisateurs u ON b.auteur_id = u.id
+       WHERE ${whereClause}`,
+      [req.params.idOrSlug]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Billet introuvable ou non publié.' });
+    }
+
+    const billet = rows[0];
+    const canViewDraft =
+      req.user && (req.user.role === 'admin' || req.user.id === billet.auteur_id);
+
+    if (billet.statut !== 'publie' && !canViewDraft) {
+      return res.status(404).json({ error: 'Billet introuvable ou non publié.' });
+    }
+
+    res.json(billet);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Créer un billet (protégé : auteur ou admin)
 router.post('/', auth, async (req, res) => {
   try {
     const { titre, contenu, media_url = null, statut = 'publie' } = req.body;
@@ -86,10 +133,10 @@ router.post('/', auth, async (req, res) => {
   }
 });
 
-// 5. Modifier un billet (protégé : auteur du billet ou admin)
+// 6. Modifier un billet (protégé : auteur du billet ou admin)
 router.put('/:id', auth, async (req, res) => {
   try {
-    const { titre, contenu, media_url = null, statut } = req.body;
+    const { titre, contenu, media_url, statut } = req.body;
     const [rows] = await db.query('SELECT * FROM billets WHERE id = ?', [req.params.id]);
 
     if (rows.length === 0) {
@@ -104,21 +151,22 @@ router.put('/:id', auth, async (req, res) => {
     const nouveauStatut = statut || billet.statut;
     const date_publication =
       nouveauStatut === 'publie' && !billet.date_publication ? new Date() : billet.date_publication;
+    const nouvelleMediaUrl = media_url !== undefined ? media_url : billet.media_url;
 
     await db.query(
       `UPDATE billets
        SET titre = ?, contenu = ?, media_url = ?, statut = ?, date_publication = ?, date_modification = NOW()
        WHERE id = ?`,
-      [titre || billet.titre, contenu || billet.contenu, media_url, nouveauStatut, date_publication, req.params.id]
+      [titre || billet.titre, contenu || billet.contenu, nouvelleMediaUrl, nouveauStatut, date_publication, req.params.id]
     );
 
-    res.json({ message: 'Billet mis à jour avec succès' });
+    res.json({ message: 'Billet mis à jour avec succès', id: billet.id });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// 6. Supprimer un billet (protégé : auteur du billet ou admin)
+// 7. Supprimer un billet (protégé : auteur du billet ou admin)
 router.delete('/:id', auth, async (req, res) => {
   try {
     const [rows] = await db.query('SELECT auteur_id FROM billets WHERE id = ?', [req.params.id]);
